@@ -3,30 +3,63 @@
 const http = require('node:http');
 const sharp = require('sharp');
 
-// Keep RAM footprint small inside Railway's 0.5 GB / 1 vCPU service
+// Keep RAM low inside Railway's 0.5 GB / 1 vCPU service
 sharp.cache(false);
 sharp.concurrency(1);
 
 const PORT = Number(process.env.PORT) || 3000;
+
+// Exact constants from scripts/generate_posters.py
 const W = 500;
 const H = 750;
+const WEBP_QUALITY = 82;
+const PILL_FONT_SCALE = 0.95;
 
-// Original Afternoon Heavy layout specs (500x750)
-const PILL_H = 52;
-const PILL_R = 22;
-const PILL_FONT_SIZE = 24;
-const META_FONT_SIZE = 23;
+const scale95 = (v) => Math.round(v * PILL_FONT_SCALE);
+
+const PILL_FONT_SIZE = Math.max(11, scale95(Math.round(H * 0.062))); // 44px
+const PILL_PAD_X = scale95(W * 0.06);                                // 28px
+const PILL_H = Math.max(16, scale95(Math.round(H * 0.104)));         // 74px
+const PILL_R = Math.max(4, scale95(Math.round(H * (22.0 / 750.0)))); // 21px
+const PILL_MAX_W = W * 0.92;                                         // 460px
+
+const META_FONT_SIZE = Math.max(11, scale95(Math.round(H * 0.059))); // 42px
 const INTER_CAP_RATIO = 0.727;
-const META_Y = Math.round(H * 0.915); // 686px
-const LOGO_MAX_W = Math.round(W * 0.78); // 390px
-const LOGO_MAX_H = Math.round(H * 0.20); // 150px
-const LOGO_GAP = Math.round(H * 0.025); // 19px above meta line
+const META_CAP_H = META_FONT_SIZE * INTER_CAP_RATIO;                 // ~30.5px
+const STAR_SIZE = Math.max(1, Math.round(META_CAP_H * 0.92));        // 28px
+const STAR_GAP = Math.max(2, Math.round(STAR_SIZE * 0.42));          // 12px
+const SHADOW_OFFSET = Math.max(1, Math.round(H * 0.0028));           // 2px
+const SHADOW_BLUR = Math.max(1.2, H * 0.0035);                       // 2.625px
+
+const LOGO_MAX_W = Math.round(W * 0.78);                             // 390px
+const LOGO_MAX_H = Math.round(H * 0.20);                             // 150px
+const GAP_ABOVE_TEXT = H * 0.025;                                    // 18.75px
+const TITLE_MIN_TOP = Math.round(H * 0.14);                          // 105px
 
 const CACHE_HEADER = 'public, max-age=604800, s-maxage=604800, stale-while-revalidate=86400';
 const TMDB_PATH_RE = /^\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,120}\.(jpg|jpeg|png|webp)$/i;
 const HEX_RE = /^#?([0-9a-f]{6})$/i;
 
-// Lightweight queue so bursts from Nuvio don't spike RAM
+const GENRE_SHORT_MAP = {
+  'science fiction': 'Sci-Fi',
+  'sci-fi & fantasy': 'Sci-Fi',
+  'sci-fi': 'Sci-Fi',
+  'documentary': 'Doc',
+  'action & adventure': 'Action',
+  'war & politics': 'War',
+  'reality tv': 'Reality',
+  'reality': 'Reality',
+  'tv movie': 'Movie',
+  'news': 'News',
+  'talk': 'Talk',
+  'kids': 'Kids',
+  'soap': 'Soap',
+};
+
+const SCRIPT_TITLE_GENRES = new Set(['comedy', 'family', 'romance']);
+const SERIF_TITLE_GENRES = new Set(['drama', 'biography', 'history']);
+
+// Concurrency queue for 0.5 GB container stability
 const MAX_CONCURRENT = 2;
 const MAX_QUEUE = 24;
 let activeCount = 0;
@@ -45,11 +78,8 @@ function acquireSlot() {
 
 function releaseSlot() {
   const next = waitQueue.shift();
-  if (next) {
-    next(); // keep activeCount unchanged while handing slot to next job
-  } else {
-    activeCount = Math.max(0, activeCount - 1);
-  }
+  if (next) next();
+  else activeCount = Math.max(0, activeCount - 1);
 }
 
 function escapeXml(str) {
@@ -61,169 +91,317 @@ function escapeXml(str) {
     .replace(/'/g, '&#39;');
 }
 
-// Fast character-width estimate for Inter (avoids needing a canvas/font measurer)
-function estimateTextWidth(text, fontSize, weight = 600, letterSpacing = 0) {
-  const wFactor = weight >= 700 ? 1.05 : weight >= 600 ? 1.02 : 1.0;
-  let units = 0;
-  for (const ch of text) {
-    if ('ilIjft1.,:;\'!| '.includes(ch)) units += ch === ' ' ? 0.28 : 0.29;
-    else if ('r()-/'.includes(ch)) units += 0.39;
-    else if ('MW'.includes(ch)) units += 0.90;
-    else if ('mw'.includes(ch)) units += 0.80;
-    else if (ch >= 'A' && ch <= 'Z') units += 0.67;
-    else if (ch >= '0' && ch <= '9') units += 0.62;
-    else if (ch === '#') units += 0.65;
-    else if (ch === '•' || ch === '·') units += 0.32;
-    else units += 0.55;
-  }
-  const extra = Math.max(0, text.length - 1) * letterSpacing;
-  return units * fontSize * wFactor + extra;
+function shortGenreLabel(raw) {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  return GENRE_SHORT_MAP[cleaned.toLowerCase()] || cleaned;
 }
 
-function rgbToHsl(r, g, b) {
+// Accurate per-character advance table for Inter (Bold / SemiBold)
+function estimateInterWidth(text, fontSize, weight = 600, tracking = 0) {
+  const wMul = weight >= 700 ? 1.03 : 1.0;
+  let units = 0;
+  for (const ch of text) {
+    if (ch === ' ') units += 0.27;
+    else if ('ilI|!.,:;\'`'.includes(ch)) units += 0.27;
+    else if ('jtfr()[]/-'.includes(ch)) units += 0.38;
+    else if ('•·'.includes(ch)) units += 0.34;
+    else if ('MW'.includes(ch)) units += 0.92;
+    else if ('mw'.includes(ch)) units += 0.84;
+    else if ('OQCGD'.includes(ch)) units += 0.74;
+    else if (ch >= 'A' && ch <= 'Z') units += 0.67;
+    else if (ch >= '0' && ch <= '9') units += 0.61;
+    else if (ch === '#') units += 0.66;
+    else if ('abdeghknopquvxyz'.includes(ch)) units += 0.57;
+    else if ('cs'.includes(ch)) units += 0.53;
+    else units += 0.56;
+  }
+  const extra = Math.max(0, text.length - 1) * tracking;
+  return units * fontSize * wMul + extra;
+}
+
+function rgbToHls(r, g, b) {
   r /= 255; g /= 255; b /= 255;
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
-  const d = max - min;
   const l = (max + min) / 2;
+  if (max === min) return { h: 0, l, s: 0 };
+  const d = max - min;
+  const s = l <= 0.5 ? d / (max + min) : d / (2 - max - min);
   let h = 0;
-  let s = 0;
-  if (d !== 0) {
-    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-    switch (max) {
-      case r: h = ((g - b) / d + (g < b ? 6 : 0)) / 6; break;
-      case g: h = ((b - r) / d + 2) / 6; break;
-      default: h = ((r - g) / d + 4) / 6; break;
-    }
+  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return { h: h / 6, l, s };
+}
+
+function hlsToHex(h, l, s) {
+  const hue2rgb = (m1, m2, hv) => {
+    let t = hv % 1;
+    if (t < 0) t += 1;
+    if (t < 1 / 6) return m1 + (m2 - m1) * 6 * t;
+    if (t < 1 / 2) return m2;
+    if (t < 2 / 3) return m1 + (m2 - m1) * (2 / 3 - t) * 6;
+    return m1;
+  };
+  let r, g, b;
+  if (s === 0) {
+    r = g = b = l;
+  } else {
+    const m2 = l <= 0.5 ? l * (1 + s) : l + s - l * s;
+    const m1 = 2 * l - m2;
+    r = hue2rgb(m1, m2, h + 1 / 3);
+    g = hue2rgb(m1, m2, h);
+    b = hue2rgb(m1, m2, h - 1 / 3);
   }
-  return { h: h * 360, s, l };
+  const toHex = (v) => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
-function hslToHex(h, s, l) {
-  const c = (1 - Math.abs(2 * l - 1)) * s;
-  const hp = ((h % 360) + 360) % 360 / 60;
-  const x = c * (1 - Math.abs((hp % 2) - 1));
-  let r1 = 0, g1 = 0, b1 = 0;
-  if (hp < 1) { r1 = c; g1 = x; }
-  else if (hp < 2) { r1 = x; g1 = c; }
-  else if (hp < 3) { g1 = c; b1 = x; }
-  else if (hp < 4) { g1 = x; b1 = c; }
-  else if (hp < 5) { r1 = x; b1 = c; }
-  else { r1 = c; b1 = x; }
-  const m = l - c / 2;
-  const toHex = (v) => Math.round((v + m) * 255).toString(16).padStart(2, '0');
-  return `#${toHex(r1)}${toHex(g1)}${toHex(b1)}`;
-}
-
-// Fast 12-cluster hue quantization on a 40x60 sample -> vivid pastel-accent tuned for #111111 text
-async function extractAdaptivePillColor(imageBuffer) {
+// 12-color Median Cut matching generate_posters.py::sample_pastel_badge_colors
+async function samplePastelBadgeColor(imageBuffer) {
+  const MONO_FALLBACK = '#D6D9DF';
   const { data, info } = await sharp(imageBuffer)
-    .resize(40, 60, { fit: 'cover' })
+    .resize(80, 120, { fit: 'inside' })
     .removeAlpha()
     .raw()
     .toBuffer({ resolveWithObject: true });
 
-  const bins = Array.from({ length: 12 }, () => ({
-    count: 0,
-    satSum: 0,
-    rSum: 0,
-    gSum: 0,
-    bSum: 0,
-  }));
+  const pixels = [];
+  for (let i = 0; i < data.length; i += info.channels) {
+    pixels.push([data[i], data[i + 1], data[i + 2]]);
+  }
+  if (!pixels.length) return MONO_FALLBACK;
 
-  const step = info.channels;
-  for (let i = 0; i < data.length; i += step) {
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
-    const { h, s, l } = rgbToHsl(r, g, b);
-    if (l < 0.14 || l > 0.88 || s < 0.16) continue;
-    const idx = Math.floor(h / 30) % 12;
-    const bin = bins[idx];
-    bin.count++;
-    bin.satSum += s;
-    bin.rSum += r;
-    bin.gSum += g;
-    bin.bSum += b;
+  // Median-cut split into 12 buckets
+  let buckets = [pixels];
+  while (buckets.length < 12) {
+    let splitIdx = -1;
+    let bestSpan = -1;
+    let bestChannel = 0;
+    for (let i = 0; i < buckets.length; i++) {
+      const b = buckets[i];
+      if (b.length < 2) continue;
+      let rMin = 255, rMax = 0, gMin = 255, gMax = 0, bMin = 255, bMax = 0;
+      for (const p of b) {
+        if (p[0] < rMin) rMin = p[0]; if (p[0] > rMax) rMax = p[0];
+        if (p[1] < gMin) gMin = p[1]; if (p[1] > gMax) gMax = p[1];
+        if (p[2] < bMin) bMin = p[2]; if (p[2] > bMax) bMax = p[2];
+      }
+      const rSpan = rMax - rMin;
+      const gSpan = gMax - gMin;
+      const bSpan = bMax - bMin;
+      const span = Math.max(rSpan, gSpan, bSpan);
+      if (span > bestSpan) {
+        bestSpan = span;
+        splitIdx = i;
+        bestChannel = rSpan >= gSpan && rSpan >= bSpan ? 0 : (gSpan >= bSpan ? 1 : 2);
+      }
+    }
+    if (splitIdx === -1 || bestSpan <= 0) break;
+    const target = buckets.splice(splitIdx, 1)[0];
+    target.sort((a, b) => a[bestChannel] - b[bestChannel]);
+    const mid = target.length >> 1;
+    buckets.push(target.slice(0, mid), target.slice(mid));
   }
 
-  let best = null;
-  let bestScore = 0;
-  for (const bin of bins) {
-    if (bin.count < 8) continue;
-    const avgSat = bin.satSum / bin.count;
-    // Favor vivid dominant hues without letting tiny stray specks win
-    const score = Math.sqrt(bin.count) * (0.45 + avgSat * 1.6);
+  let bestHue = null;
+  let bestSat = 0;
+  let bestScore = -1;
+
+  for (const b of buckets) {
+    if (!b.length) continue;
+    let rSum = 0, gSum = 0, bSum = 0;
+    for (const p of b) { rSum += p[0]; gSum += p[1]; bSum += p[2]; }
+    const r = rSum / b.length;
+    const g = gSum / b.length;
+    const bl = bSum / b.length;
+    const { h, l, s } = rgbToHls(r, g, bl);
+    if (l < 0.12 || l > 0.90 || s < 0.18) continue;
+    const score = s * Math.pow(b.length, 0.35);
     if (score > bestScore) {
       bestScore = score;
-      best = bin;
+      bestHue = h;
+      bestSat = s;
     }
   }
 
-  if (!best) return '#F4C97A'; // warm neutral fallback for grayscale posters
+  if (bestHue === null) return MONO_FALLBACK;
 
-  const avgR = best.rSum / best.count;
-  const avgG = best.gSum / best.count;
-  const avgB = best.bSum / best.count;
-  const { h, s, l } = rgbToHsl(avgR, avgG, avgB);
-
-  const clampedS = Math.min(0.85, Math.max(0.70, s * 1.15));
-  const clampedL = Math.min(0.74, Math.max(0.67, l > 0.60 ? l : 0.70));
-  return hslToHex(h, clampedS, clampedL);
+  const bgS = Math.min(Math.max(bestSat, 0.70), 0.85);
+  const hueDeg = bestHue * 360.0;
+  const bgL = (hueDeg >= 200.0 && hueDeg <= 305.0) ? 0.74 : 0.68;
+  return hlsToHex(bestHue, bgL, bgS);
 }
 
-function buildStarPolygon(cx, cy, outerR, innerR) {
+function buildStarPolygon(cx, cy, size) {
+  const outerR = size * 0.48;
+  const innerR = outerR * 0.40;
   const pts = [];
   for (let i = 0; i < 10; i++) {
-    const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+    const rad = ((-90 + i * 36) * Math.PI) / 180;
     const r = i % 2 === 0 ? outerR : innerR;
-    pts.push(`${(cx + r * Math.cos(angle)).toFixed(1)},${(cy + r * Math.sin(angle)).toFixed(1)}`);
+    pts.push(`${(cx + r * Math.cos(rad)).toFixed(2)},${(cy + r * Math.sin(rad)).toFixed(2)}`);
   }
   return pts.join(' ');
 }
 
-function wrapTitleLines(title, maxChars = 17) {
-  const words = title.trim().split(/\s+/).filter(Boolean);
-  if (!words.length) return [];
-  const lines = [];
-  let current = '';
-  for (const word of words) {
-    const candidate = current ? `${current} ${word}` : word;
-    if (candidate.length <= maxChars || !current) {
-      current = candidate;
-    } else {
-      lines.push(current);
-      current = word;
-      if (lines.length === 2) break;
-    }
+function resolveTitleStyle(genre) {
+  const g = (genre || '').trim().toLowerCase();
+  if (SCRIPT_TITLE_GENRES.has(g)) {
+    return { key: 'lobster', family: 'Lobster, Inter, DejaVu Sans, sans-serif', tracking: 0.5, upper: false, startSize: scale95(Math.round(H * 0.088)) };
   }
-  if (current && lines.length < 2) lines.push(current);
-  return lines.slice(0, 2);
+  if (SERIF_TITLE_GENRES.has(g)) {
+    return { key: 'playfair', family: 'Playfair Display, Georgia, Inter, serif', tracking: 2.5, upper: false, startSize: scale95(Math.round(H * 0.088)) };
+  }
+  return { key: 'bebas', family: 'Bebas Neue, Inter, DejaVu Sans, sans-serif', tracking: 5.0, upper: true, startSize: scale95(Math.round(H * 0.115)) };
 }
 
-function buildGradientSvg() {
+function wrapTitleTwoLines(text, fontSize, tracking, maxW) {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return { lines: [], fits: true };
+  const measure = (s) => estimateInterWidth(s, fontSize, 700, tracking);
+  if (measure(text) <= maxW) return { lines: [text], fits: true };
+  if (words.length === 1) return { lines: [text], fits: false };
+
+  let best = null;
+  let bestDiff = Infinity;
+  for (let i = 1; i < words.length; i++) {
+    const l1 = words.slice(0, i).join(' ');
+    const l2 = words.slice(i).join(' ');
+    const w1 = measure(l1);
+    const w2 = measure(l2);
+    if (w1 <= maxW && w2 <= maxW) {
+      const diff = Math.abs(w1 - w2);
+      if (diff < bestDiff) { bestDiff = diff; best = [l1, l2]; }
+    }
+  }
+  if (best) return { lines: best, fits: true };
+
+  let bestMax = Infinity;
+  let fallback = [words[0], words.slice(1).join(' ')];
+  for (let i = 1; i < words.length; i++) {
+    const l1 = words.slice(0, i).join(' ');
+    const l2 = words.slice(i).join(' ');
+    const m = Math.max(measure(l1), measure(l2));
+    if (m < bestMax) { bestMax = m; fallback = [l1, l2]; }
+  }
+  return { lines: fallback, fits: false };
+}
+
+function buildVignetteAndGradientSvg(keepMode) {
+  const gradStart = keepMode ? '76%' : '52%';
+  const gradEndOpacity = keepMode ? '0.7216' : '0.9412'; // 184/255 vs 240/255
   return Buffer.from(`<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <linearGradient id="ahBottomGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="52%" stop-color="#000000" stop-opacity="0"/>
-      <stop offset="100%" stop-color="#000000" stop-opacity="0.94"/>
+    <linearGradient id="ahTopVig" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.1804"/>
+      <stop offset="18%" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ahBotGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="${gradStart}" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="${gradEndOpacity}"/>
     </linearGradient>
   </defs>
-  <rect x="0" y="0" width="${W}" height="${H}" fill="url(#ahBottomGrad)"/>
+  <rect x="0" y="0" width="${W}" height="${H}" fill="url(#ahTopVig)"/>
+  <rect x="0" y="0" width="${W}" height="${H}" fill="url(#ahBotGrad)"/>
 </svg>`);
 }
 
-function buildUiSvg({ badge, pillColor, genre, rating, fallbackTitle, hasLogo }) {
+function buildUiSvg({ badge, pillColor, genre, rating, titleText, hasLogo, keepMode }) {
+  const centerY = H * (keepMode ? 0.945 : 0.915);
+  const textTopY = centerY - META_CAP_H / 2;
   const parts = [];
-  const capH = META_FONT_SIZE * INTER_CAP_RATIO;
 
-  // 1. Top status pill (flush top, bottom-only rounded corners, Title Case, #111111)
+  // 1. Optional custom fallback title (Stamp Mode only, when no PNG logo is supplied)
+  if (!keepMode && !hasLogo && titleText) {
+    const style = resolveTitleStyle(genre);
+    const cleaned = titleText.replace(/\s+/g, ' ').trim();
+    const display = style.upper ? cleaned.toUpperCase() : cleaned;
+    const minSize = Math.max(13, scale95(Math.round(H * 0.044))); // 31px
+    const maxW = W * 0.86;
+    const maxH = H * 0.22;
+
+    let chosenSize = minSize;
+    let chosenLines = [display];
+    for (let sz = style.startSize; sz >= minSize; sz -= 2) {
+      const { lines, fits } = wrapTitleTwoLines(display, sz, style.tracking, maxW);
+      if (!fits) continue;
+      const lineGap = lines.length > 1 ? Math.round(sz * 0.14) : 0;
+      const totalH = lines.length * (sz * 0.78) + lineGap * (lines.length - 1);
+      if (totalH <= maxH) {
+        chosenSize = sz;
+        chosenLines = lines;
+        break;
+      }
+    }
+
+    const lineH = chosenSize * 0.78;
+    const lineGap = chosenLines.length > 1 ? Math.round(chosenSize * 0.14) : 0;
+    const totalH = chosenLines.length * lineH + lineGap * (chosenLines.length - 1);
+    const startY = Math.max(TITLE_MIN_TOP, textTopY - GAP_ABOVE_TEXT - totalH);
+
+    parts.push('<g filter="url(#ahTitleShadow)">');
+    chosenLines.forEach((ln, idx) => {
+      const baselineY = startY + idx * (lineH + lineGap) + lineH;
+      parts.push(
+        `<text x="${W / 2}" y="${baselineY.toFixed(1)}" text-anchor="middle" ` +
+        `font-family="${style.family}" font-size="${chosenSize}" font-weight="700" ` +
+        `letter-spacing="${style.tracking}" fill="#FFFFFF">${escapeXml(ln)}</text>`
+      );
+    });
+    parts.push('</g>');
+  }
+
+  // 2. Bottom centered Genre ★ Rating line (42px Inter SemiBold, 172/255 white, blurred drop shadow)
+  const cleanGenre = shortGenreLabel(genre);
+  const cleanRating = rating || '';
+  if (cleanGenre || cleanRating) {
+    const fill = 'rgba(255,255,255,0.6745)';
+    const baselineY = (centerY + META_CAP_H / 2).toFixed(1);
+    const fontAttrs = `font-family="Inter, DejaVu Sans, sans-serif" font-size="${META_FONT_SIZE}" font-weight="600" fill="${fill}"`;
+
+    parts.push('<g filter="url(#ahMetaShadow)">');
+    if (cleanGenre && cleanRating) {
+      const gw = estimateInterWidth(cleanGenre, META_FONT_SIZE, 600);
+      const rw = estimateInterWidth(cleanRating, META_FONT_SIZE, 600);
+      const totalW = gw + STAR_GAP + STAR_SIZE + STAR_GAP + rw;
+      const startX = (W - totalW) / 2;
+      const starLeft = startX + gw + STAR_GAP;
+      const starCx = starLeft + STAR_SIZE / 2;
+      const starRight = starLeft + STAR_SIZE;
+
+      // Anchor Genre to the LEFT of the star and Rating to the RIGHT so they can NEVER collide
+      parts.push(`<text x="${(starLeft - STAR_GAP).toFixed(1)}" y="${baselineY}" text-anchor="end" ${fontAttrs}>${escapeXml(cleanGenre)}</text>`);
+      parts.push(`<polygon points="${buildStarPolygon(starCx, centerY, STAR_SIZE)}" fill="${fill}"/>`);
+      parts.push(`<text x="${(starRight + STAR_GAP).toFixed(1)}" y="${baselineY}" text-anchor="start" ${fontAttrs}>${escapeXml(cleanRating)}</text>`);
+    } else if (cleanRating) {
+      const rw = estimateInterWidth(cleanRating, META_FONT_SIZE, 600);
+      const totalW = STAR_SIZE + STAR_GAP + rw;
+      const starLeft = (W - totalW) / 2;
+      const starCx = starLeft + STAR_SIZE / 2;
+      const starRight = starLeft + STAR_SIZE;
+
+      parts.push(`<polygon points="${buildStarPolygon(starCx, centerY, STAR_SIZE)}" fill="${fill}"/>`);
+      parts.push(`<text x="${(starRight + STAR_GAP).toFixed(1)}" y="${baselineY}" text-anchor="start" ${fontAttrs}>${escapeXml(cleanRating)}</text>`);
+    } else {
+      parts.push(`<text x="${W / 2}" y="${baselineY}" text-anchor="middle" ${fontAttrs}>${escapeXml(cleanGenre)}</text>`);
+    }
+    parts.push('</g>');
+  }
+
+  // 3. Top status pill (flush y=0, 74px tall, 21px bottom radius, 44px Inter Bold, #111111)
   if (badge) {
-    const cleanBadge = badge.slice(0, 28);
-    const estW = estimateTextWidth(cleanBadge, PILL_FONT_SIZE, 700, 0.15);
-    const pillW = Math.min(430, Math.max(126, Math.round(estW + 46)));
-    const x0 = Math.round((W - pillW) / 2);
-    const x1 = x0 + pillW;
+    const cleanBadge = badge.slice(0, 32);
+    let fontSize = PILL_FONT_SIZE;
+    let tw = estimateInterWidth(cleanBadge, fontSize, 700);
+    while (tw + PILL_PAD_X * 2 > PILL_MAX_W && fontSize > 11) {
+      fontSize -= 1;
+      tw = estimateInterWidth(cleanBadge, fontSize, 700);
+    }
+    const tabW = Math.min(W, Math.round(tw + PILL_PAD_X * 2));
+    const x0 = Math.floor((W - tabW) / 2);
+    const x1 = x0 + tabW;
     const d = [
       `M ${x0},0`,
       `L ${x1},0`,
@@ -233,98 +411,55 @@ function buildUiSvg({ badge, pillColor, genre, rating, fallbackTitle, hasLogo })
       `Q ${x0},${PILL_H} ${x0},${PILL_H - PILL_R}`,
       'Z',
     ].join(' ');
-    const textY = Math.round(PILL_H / 2 + PILL_FONT_SIZE * 0.34);
+    const capH = fontSize * INTER_CAP_RATIO;
+    const textY = (PILL_H / 2 + capH / 2).toFixed(1);
 
     parts.push(`<path d="${d}" fill="${pillColor}"/>`);
     parts.push(
-      `<text x="${W / 2}" y="${textY}" text-anchor="middle" ` +
-      `font-family="Inter, DejaVu Sans, sans-serif" font-size="${PILL_FONT_SIZE}" ` +
-      `font-weight="700" letter-spacing="0.15" fill="#111111">${escapeXml(cleanBadge)}</text>`
+      `<text x="${(x0 + tabW / 2).toFixed(1)}" y="${textY}" text-anchor="middle" ` +
+      `font-family="Inter, DejaVu Sans, sans-serif" font-size="${fontSize}" ` +
+      `font-weight="700" fill="#111111">${escapeXml(cleanBadge)}</text>`
     );
   }
 
-  // 2. Optional fallback title (only when caller sends &title= with no &logo=)
-  if (!hasLogo && fallbackTitle) {
-    const lines = wrapTitleLines(fallbackTitle, 17);
-    const titleSize = lines.length > 1 ? 38 : 42;
-    const lineH = Math.round(titleSize * 1.12);
-    const bottomY = Math.round(META_Y - capH - LOGO_GAP);
-    const startY = bottomY - (lines.length - 1) * lineH;
-    lines.forEach((line, idx) => {
-      const ly = startY + idx * lineH;
-      const esc = escapeXml(line);
-      parts.push(
-        `<text x="${W / 2}" y="${ly + 2}" text-anchor="middle" ` +
-        `font-family="Inter, DejaVu Sans, sans-serif" font-size="${titleSize}" ` +
-        `font-weight="700" letter-spacing="1.2" fill="rgba(0,0,0,0.62)">${esc}</text>`
-      );
-      parts.push(
-        `<text x="${W / 2}" y="${ly}" text-anchor="middle" ` +
-        `font-family="Inter, DejaVu Sans, sans-serif" font-size="${titleSize}" ` +
-        `font-weight="700" letter-spacing="1.2" fill="rgba(255,255,255,0.95)">${esc}</text>`
-      );
-    });
-  }
-
-  // 3. Bottom centered Genre ★ Rating line (91.5% height, 67% white opacity, zero-blur shadow)
-  const cleanGenre = genre ? genre.slice(0, 26).trim() : '';
-  const cleanRating = rating || '';
-  if (cleanGenre || cleanRating) {
-    const starOuterD = capH * 0.92;
-    const starOuterR = starOuterD / 2;
-    const starInnerR = starOuterR * 0.41;
-    const gap = 8;
-
-    const genreW = cleanGenre ? estimateTextWidth(cleanGenre, META_FONT_SIZE, 600, 0.2) : 0;
-    const ratingW = cleanRating ? estimateTextWidth(cleanRating, META_FONT_SIZE, 600, 0.2) : 0;
-
-    let totalW = 0;
-    if (cleanGenre && cleanRating) totalW = genreW + gap + starOuterD + gap + ratingW;
-    else if (cleanRating) totalW = starOuterD + gap + ratingW;
-    else totalW = genreW;
-
-    let cursorX = (W - totalW) / 2;
-    const metaFill = 'rgba(255,255,255,0.67)';
-    const metaShadow = 'rgba(0,0,0,0.65)';
-    const fontAttrs = `font-family="Inter, DejaVu Sans, sans-serif" font-size="${META_FONT_SIZE}" font-weight="600" letter-spacing="0.2"`;
-
-    if (cleanGenre) {
-      const gx = cursorX.toFixed(1);
-      const escG = escapeXml(cleanGenre);
-      parts.push(`<text x="${gx}" y="${META_Y + 1.5}" ${fontAttrs} fill="${metaShadow}">${escG}</text>`);
-      parts.push(`<text x="${gx}" y="${META_Y}" ${fontAttrs} fill="${metaFill}">${escG}</text>`);
-      cursorX += genreW + gap;
-    }
-
-    if (cleanRating) {
-      const starCx = cursorX + starOuterR;
-      const starCy = META_Y - capH / 2;
-      const shadowPts = buildStarPolygon(starCx, starCy + 1.5, starOuterR, starInnerR);
-      const starPts = buildStarPolygon(starCx, starCy, starOuterR, starInnerR);
-      parts.push(`<polygon points="${shadowPts}" fill="${metaShadow}"/>`);
-      parts.push(`<polygon points="${starPts}" fill="${metaFill}"/>`);
-      cursorX += starOuterD + gap;
-
-      const rx = cursorX.toFixed(1);
-      const escR = escapeXml(cleanRating);
-      parts.push(`<text x="${rx}" y="${META_Y + 1.5}" ${fontAttrs} fill="${metaShadow}">${escR}</text>`);
-      parts.push(`<text x="${rx}" y="${META_Y}" ${fontAttrs} fill="${metaFill}">${escR}</text>`);
-    }
-  }
-
-  return Buffer.from(`<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">${parts.join('')}</svg>`);
+  return Buffer.from(`<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <filter id="ahMetaShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="${SHADOW_BLUR.toFixed(2)}" result="blur"/>
+      <feOffset in="blur" dx="${SHADOW_OFFSET}" dy="${SHADOW_OFFSET}" result="off"/>
+      <feComponentTransfer in="off" result="dim">
+        <feFuncA type="linear" slope="0.70"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode in="dim"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="ahTitleShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="5.2" result="blur"/>
+      <feOffset in="blur" dx="0" dy="2" result="off"/>
+      <feComponentTransfer in="off" result="dim">
+        <feFuncA type="linear" slope="0.72"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode in="dim"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  ${parts.join('')}
+</svg>`);
 }
 
 async function fetchImageBuffer(url, label) {
   const res = await fetch(url, {
     signal: AbortSignal.timeout(8000),
-    headers: { 'User-Agent': 'ah-poster-worker/2.0' },
+    headers: { 'User-Agent': 'ah-poster-worker/3.0' },
   });
   if (!res.ok) {
     throw Object.assign(new Error(`${label} returned ${res.status}`), { status: 502 });
   }
-  const ab = await res.arrayBuffer();
-  return Buffer.from(ab);
+  return Buffer.from(await res.arrayBuffer());
 }
 
 function normalizeRating(raw) {
@@ -350,8 +485,10 @@ async function handlePoster(url, res) {
   const badge = (url.searchParams.get('badge') || '').trim();
   const genre = (url.searchParams.get('genre') || '').trim();
   const rating = normalizeRating(url.searchParams.get('rating'));
-  const fallbackTitle = (url.searchParams.get('title') || '').trim();
+  const titleText = (url.searchParams.get('title') || '').trim();
   const pillBgParam = (url.searchParams.get('pillBg') || '').trim();
+  const keepParam = (url.searchParams.get('keep') || '').trim().toLowerCase();
+  const keepMode = keepParam === '1' || keepParam === 'true';
 
   const useBackdrop = backdropParam && TMDB_PATH_RE.test(backdropParam);
   const usePoster = pathParam && TMDB_PATH_RE.test(pathParam);
@@ -363,13 +500,12 @@ async function handlePoster(url, res) {
   const baseUrl = useBackdrop
     ? `https://image.tmdb.org/t/p/w780${backdropParam}`
     : `https://image.tmdb.org/t/p/w500${pathParam}`;
-  const validLogoUrl = logoParam && TMDB_PATH_RE.test(logoParam)
+  const validLogoUrl = !keepMode && logoParam && TMDB_PATH_RE.test(logoParam)
     ? `https://image.tmdb.org/t/p/w500${logoParam}`
     : null;
 
   await acquireSlot();
   try {
-    // Download base image and optional PNG logo in parallel (no extra TMDB API round-trips)
     const [baseRaw, logoRaw] = await Promise.all([
       fetchImageBuffer(baseUrl, 'TMDB base'),
       validLogoUrl
@@ -379,41 +515,73 @@ async function handlePoster(url, res) {
 
     const hexMatch = pillBgParam.match(HEX_RE);
     const pillColor = badge
-      ? (hexMatch ? `#${hexMatch[1]}` : await extractAdaptivePillColor(baseRaw))
-      : '#F4C97A';
+      ? (hexMatch ? `#${hexMatch[1]}` : await samplePastelBadgeColor(baseRaw))
+      : '#D6D9DF';
 
-    const layers = [{ input: buildGradientSvg(), top: 0, left: 0 }];
+    const layers = [{ input: buildVignetteAndGradientSvg(keepMode), top: 0, left: 0 }];
     let hasLogo = false;
 
-    if (logoRaw) {
-      const { data: logoPng, info: logoInfo } = await sharp(logoRaw)
-        .resize(LOGO_MAX_W, LOGO_MAX_H, { fit: 'inside', withoutEnlargement: true })
+    if (logoRaw && !keepMode) {
+      let trimmedLogo = logoRaw;
+      try {
+        trimmedLogo = await sharp(logoRaw).ensureAlpha().trim().png().toBuffer();
+      } catch (_) {
+        trimmedLogo = logoRaw;
+      }
+
+      const { data: logoPng, info: logoInfo } = await sharp(trimmedLogo)
+        .ensureAlpha()
+        .resize(LOGO_MAX_W, LOGO_MAX_H, { fit: 'inside' })
         .png()
         .toBuffer({ resolveWithObject: true });
 
-      const metaTop = META_Y - META_FONT_SIZE * INTER_CAP_RATIO;
-      const logoBottom = Math.round(metaTop - LOGO_GAP);
-      const logoTop = Math.max(PILL_H + 18, logoBottom - logoInfo.height);
-      const logoLeft = Math.round((W - logoInfo.width) / 2);
+      const centerY = H * 0.915;
+      const textTopY = centerY - META_CAP_H / 2;
+      const logoX = Math.floor((W - logoInfo.width) / 2);
+      const logoY = Math.max(TITLE_MIN_TOP, Math.round(textTopY - GAP_ABOVE_TEXT - logoInfo.height));
 
-      layers.push({ input: logoPng, top: logoTop, left: logoLeft });
+      // Subtle blurred drop shadow matching _place_logo (opacity 150/255, blur 6px, offset_y 2px)
+      const pad = 16;
+      const shadowW = logoInfo.width + pad * 2;
+      const shadowH = logoInfo.height + pad * 2;
+      const alphaBuf = await sharp(logoPng)
+        .extractChannel('alpha')
+        .extend({ top: pad, bottom: pad, left: pad, right: pad, background: { r: 0, g: 0, b: 0, alpha: 0 } })
+        .linear(150 / 255, 0)
+        .blur(6)
+        .raw()
+        .toBuffer();
+
+      const shadowPng = await sharp({
+        create: { width: shadowW, height: shadowH, channels: 3, background: { r: 0, g: 0, b: 0 } },
+      })
+        .joinChannel(alphaBuf, { raw: { width: shadowW, height: shadowH, channels: 1 } })
+        .png()
+        .toBuffer();
+
+      layers.push({ input: shadowPng, top: Math.max(0, logoY - pad + 2), left: Math.max(0, logoX - pad) });
+      layers.push({ input: logoPng, top: logoY, left: logoX });
       hasLogo = true;
     }
 
-    const uiSvg = buildUiSvg({
-      badge,
-      pillColor,
-      genre,
-      rating,
-      fallbackTitle: useBackdrop ? fallbackTitle : '',
-      hasLogo,
+    layers.push({
+      input: buildUiSvg({
+        badge,
+        pillColor,
+        genre,
+        rating,
+        titleText,
+        hasLogo,
+        keepMode,
+      }),
+      top: 0,
+      left: 0,
     });
-    layers.push({ input: uiSvg, top: 0, left: 0 });
 
     const out = await sharp(baseRaw)
       .resize(W, H, { fit: 'cover', position: 'centre' })
       .composite(layers)
-      .webp({ quality: 82, effort: 2 })
+      .webp({ quality: WEBP_QUALITY, effort: 2 })
       .toBuffer();
 
     res.writeHead(200, {
